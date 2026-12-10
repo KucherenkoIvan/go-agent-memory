@@ -198,7 +198,6 @@ func (f *formModel) input() (managememories.StoreInput, error) {
 		Content:    f.content.Value(),
 		Summary:    f.summary.Value(),
 		Keywords:   keywords,
-		Source:     "tui",
 		TTLHours:   ttlHours,
 		Supersedes: f.supersedes,
 	}, nil

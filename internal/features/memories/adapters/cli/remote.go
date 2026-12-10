@@ -97,7 +97,8 @@ func remoteStatusCmd(opts *options) *cobra.Command {
 }
 
 // probe checks reachability (unauthenticated health) and key validity (an
-// authenticated one-row search).
+// authenticated one-row search). It declares no face on purpose: a probe is
+// not retrieval, and the server records searches only from agent faces.
 func probe(ctx context.Context, addr, key string) (server, auth string) {
 	conn, err := grpckit.Connect(addr)
 	if err != nil {
@@ -108,7 +109,7 @@ func probe(ctx context.Context, addr, key string) (server, auth string) {
 	if _, err := healthv1.NewHealthClient(conn).Check(ctx, &healthv1.HealthCheckRequest{}); err != nil {
 		return "down", "unknown"
 	}
-	if _, err := grpcadapter.NewClient(conn, key).Search(ctx, ports.SearchFilters{Limit: 1}); err != nil {
+	if _, err := grpcadapter.NewClient(conn, key).As(ports.Caller{}).Search(ctx, ports.SearchFilters{Limit: 1}); err != nil {
 		return "ok", "invalid"
 	}
 	return "ok", "ok"

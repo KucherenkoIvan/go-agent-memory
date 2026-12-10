@@ -91,7 +91,7 @@ const reconnectProbeTimeout = 5 * time.Second
 // dialing is lazy (a bogus endpoint "connects" fine and only fails on the
 // first RPC), so the new service is probed with a real request before the
 // app is told it is connected.
-func reconnectCmd(ctx context.Context, cleanup func(), connect Connect) tea.Cmd {
+func reconnectCmd(ctx context.Context, cleanup func(), connect scopedConnect) tea.Cmd {
 	return func() tea.Msg {
 		if cleanup != nil {
 			cleanup()

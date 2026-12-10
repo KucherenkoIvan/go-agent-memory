@@ -33,24 +33,23 @@ type Service interface {
 	Delete(ctx context.Context, id domain.MemoryID) error
 }
 
-// New wires the local Service: port → adapter, then use-cases.
-func New(db *kernelsqlite.Client, pub *events.ChannelPublisher) Service {
-	var repo ports.MemoryRepository = sqliteadapter.NewMemoryRepository(db)
-	var reader ports.MemoryReader = sqliteadapter.NewMemoryReader(db)
-	var producer ports.MemoryEventProducer = pub
-	var txManager ddd.TxManager = db
-
-	return &localService{
-		store:  managememories.NewStoreCommand(txManager, ddd.UUIDv7Generator{}, ddd.SystemClock{}, repo, producer),
-		rate:   managememories.NewRateCommand(txManager, repo, producer),
-		delete: managememories.NewDeleteCommand(txManager, repo, producer),
-		search: managememories.NewSearchQuery(reader),
-		get:    managememories.NewGetQuery(reader),
-		recall: managememories.NewRecallQuery(reader),
-	}
+// Backend is what a connection hands a face: nothing is callable until the
+// face says who is calling. Every Service call is attributed to that
+// caller in the usage log, so forgetting to scope is a compile error, not
+// a silently anonymous row. Faces scope once they know the caller — per
+// process for the CLI, per connection for the TUI, per request for MCP and
+// the gRPC server.
+type Backend interface {
+	As(caller ports.Caller) Service
 }
 
-type localService struct {
+// Local is the in-process Backend over one database file.
+type Local struct {
+	usage *sqliteadapter.UsageRecorder
+	uc    *useCases
+}
+
+type useCases struct {
 	store  *managememories.StoreCommand
 	rate   *managememories.RateCommand
 	delete *managememories.DeleteCommand
@@ -59,26 +58,60 @@ type localService struct {
 	recall *managememories.RecallQuery
 }
 
+// New wires the local Backend: port → adapter, then use-cases. Close it to
+// flush queued usage events.
+func New(db *kernelsqlite.Client, pub *events.ChannelPublisher) *Local {
+	var repo ports.MemoryRepository = sqliteadapter.NewMemoryRepository(db)
+	var reader ports.MemoryReader = sqliteadapter.NewMemoryReader(db)
+	var producer ports.MemoryEventProducer = pub
+	usage := sqliteadapter.NewUsageRecorder(db, ddd.SystemClock{})
+	var txManager ddd.TxManager = db
+
+	return &Local{usage: usage, uc: &useCases{
+		store:  managememories.NewStoreCommand(txManager, ddd.UUIDv7Generator{}, ddd.SystemClock{}, repo, producer, usage),
+		rate:   managememories.NewRateCommand(txManager, repo, producer, usage),
+		delete: managememories.NewDeleteCommand(txManager, repo, producer, usage),
+		search: managememories.NewSearchQuery(reader, usage),
+		get:    managememories.NewGetQuery(reader, usage),
+		recall: managememories.NewRecallQuery(reader, usage),
+	}}
+}
+
+func (l *Local) As(caller ports.Caller) Service {
+	return &localService{caller: caller, uc: l.uc}
+}
+
+// Close drains the read-path usage queue (bounded by ctx). Call it before
+// closing the database.
+func (l *Local) Close(ctx context.Context) error {
+	return l.usage.Close(ctx)
+}
+
+type localService struct {
+	caller ports.Caller
+	uc     *useCases
+}
+
 func (s *localService) Store(ctx context.Context, in managememories.StoreInput) (domain.MemoryID, error) {
-	return s.store.Execute(ctx, in)
+	return s.uc.store.Execute(ctx, s.caller, in)
 }
 
 func (s *localService) Search(ctx context.Context, filters ports.SearchFilters) (domain.SearchPage, error) {
-	return s.search.Execute(ctx, filters)
+	return s.uc.search.Execute(ctx, s.caller, filters)
 }
 
 func (s *localService) Get(ctx context.Context, id domain.MemoryID) (*domain.MemoryReadModel, error) {
-	return s.get.Execute(ctx, id)
+	return s.uc.get.Execute(ctx, s.caller, id)
 }
 
 func (s *localService) Rate(ctx context.Context, id domain.MemoryID, up bool) error {
-	return s.rate.Execute(ctx, id, up)
+	return s.uc.rate.Execute(ctx, s.caller, id, up)
 }
 
 func (s *localService) Recall(ctx context.Context, keywords []string, text string, budgetChars int) (string, error) {
-	return s.recall.Execute(ctx, keywords, text, budgetChars)
+	return s.uc.recall.Execute(ctx, s.caller, keywords, text, budgetChars)
 }
 
 func (s *localService) Delete(ctx context.Context, id domain.MemoryID) error {
-	return s.delete.Execute(ctx, id)
+	return s.uc.delete.Execute(ctx, s.caller, id)
 }

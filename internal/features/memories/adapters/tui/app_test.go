@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories"
+	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/application/ports"
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/domain"
 )
 
@@ -477,7 +478,7 @@ func TestSupersedeForm_SubmitsCorrection(t *testing.T) {
 		t.Fatalf("stores: %+v", fake.stores)
 	}
 	in := fake.stores[0]
-	if in.Supersedes != "m1" || in.Source != "tui" || in.Summary != "old summary!" {
+	if in.Supersedes != "m1" || in.Source != "" || in.Summary != "old summary!" { // the store use-case names the face
 		t.Fatalf("store input: %+v", in)
 	}
 	if app.mode != modeList && app.mode != modeDetail {
@@ -692,5 +693,22 @@ func TestReconnect_SwapsServiceOrParks(t *testing.T) {
 	press(t, app, "esc")
 	if app.mode != modeRemote {
 		t.Fatal("esc must not leave a broken remote screen")
+	}
+}
+
+// Every connection the TUI makes — the first and each remote rebuild — is
+// scoped to the human face, so its keystroke searches stay out of analytics.
+func TestAsHuman_ScopesEveryConnection(t *testing.T) {
+	fake := &fakeService{}
+	connect := asHuman(func(context.Context) (memories.Backend, func(), error) {
+		return fake, func() {}, nil // the fake is its own backend
+	})
+	for range 2 {
+		if _, _, err := connect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(fake.callers) != 2 || fake.callers[0].Face != ports.FaceTUI || fake.callers[1].Face != ports.FaceTUI {
+		t.Fatalf("callers: %+v", fake.callers)
 	}
 }

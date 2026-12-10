@@ -16,10 +16,14 @@ import (
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/domain"
 )
 
-var _ memories.Service = (*fakeService)(nil)
+var (
+	_ memories.Service = (*fakeService)(nil)
+	_ memories.Backend = (*fakeService)(nil)
+)
 
 // fakeService records what the tools ask of the facade.
 type fakeService struct {
+	callers []ports.Caller
 	stores  []managememories.StoreInput
 	rated   []string
 	deleted []string
@@ -52,6 +56,12 @@ func (f *fakeService) Recall(context.Context, []string, string, int) (string, er
 func (f *fakeService) Delete(_ context.Context, id domain.MemoryID) error {
 	f.deleted = append(f.deleted, string(id))
 	return nil
+}
+
+// As records the caller a face scoped the facade to; the fake is its own backend.
+func (f *fakeService) As(caller ports.Caller) memories.Service {
+	f.callers = append(f.callers, caller)
+	return f
 }
 
 func connect(t *testing.T, fake *fakeService) *sdk.ClientSession {
@@ -209,4 +219,43 @@ func contains(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// The harness comes from the MCP handshake, not from the agent: every tool
+// scopes the facade to it. The source default itself lives in the store
+// use-case, so the tool passes an empty source through untouched.
+func TestCaller_ComesFromTheHandshake(t *testing.T) {
+	fake := &fakeService{memory: &domain.MemoryReadModel{
+		ID: "m1", Summary: "s", Content: "body", Keywords: []string{"k"},
+		CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+	}}
+	session := connect(t, fake) // the test client introduces itself as "test"
+
+	calls := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"store_memory", map[string]any{"content": "c", "summary": "s", "keywords": []any{"k"}, "ttlHours": 24}},
+		{"store_memory", map[string]any{"content": "c", "summary": "s", "keywords": []any{"k"}, "ttlHours": 24, "source": "claude-opus-5-5"}},
+		{"search_memory", map[string]any{"keywords": []any{"k"}}},
+		{"get_memory", map[string]any{"ids": []any{"m1"}}},
+		{"rate_memory", map[string]any{"ids": []any{"m1"}, "verdict": "up"}},
+		{"delete_memory", map[string]any{"id": "m1"}},
+		{"pack", map[string]any{"keywords": []any{"k"}}},
+	}
+	for _, c := range calls {
+		callText(t, session, c.tool, c.args)
+	}
+
+	if len(fake.callers) != len(calls) {
+		t.Fatalf("every tool must scope the facade: %d scopes for %d calls", len(fake.callers), len(calls))
+	}
+	for _, c := range fake.callers {
+		if c.Face != ports.FaceMCP || c.Client != "test" || c.KeyName != "" {
+			t.Errorf("caller: %+v", c)
+		}
+	}
+	if fake.stores[0].Source != "" || fake.stores[1].Source != "claude-opus-5-5" {
+		t.Errorf("sources must pass through as given: %q, %q", fake.stores[0].Source, fake.stores[1].Source)
+	}
 }

@@ -29,7 +29,7 @@ type SpaceRegistry struct {
 type spaceHandle struct {
 	store *storage.Store
 	pub   *events.ChannelPublisher
-	svc   memories.Service
+	local *memories.Local
 }
 
 func NewSpaceRegistry(dir string) *SpaceRegistry {
@@ -38,7 +38,7 @@ func NewSpaceRegistry(dir string) *SpaceRegistry {
 
 // ServiceFor implements grpcadapter.ServiceResolver. The mutex spans the
 // lazy open: first-opens serialize, which is fine at this scale.
-func (r *SpaceRegistry) ServiceFor(ctx context.Context, space string) (memories.Service, error) {
+func (r *SpaceRegistry) ServiceFor(ctx context.Context, space string) (memories.Backend, error) {
 	// key creation validates too; re-check before touching the filesystem
 	if err := apikeysdomain.ValidateSpaceName(space); err != nil {
 		return nil, fmt.Errorf("space registry: %w", err)
@@ -47,7 +47,7 @@ func (r *SpaceRegistry) ServiceFor(ctx context.Context, space string) (memories.
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if handle, ok := r.spaces[space]; ok {
-		return handle.svc, nil
+		return handle.local, nil
 	}
 
 	store, err := storage.Open(ctx, filepath.Join(r.dir, space+".db"))
@@ -55,18 +55,22 @@ func (r *SpaceRegistry) ServiceFor(ctx context.Context, space string) (memories.
 		return nil, fmt.Errorf("space registry: opening %s: %w", space, err)
 	}
 	pub := events.NewChannelPublisher()
-	handle := &spaceHandle{store: store, pub: pub, svc: memories.New(store.DB, pub)}
+	handle := &spaceHandle{store: store, pub: pub, local: memories.New(store.DB, pub)}
 	r.spaces[space] = handle
-	return handle.svc, nil
+	return handle.local, nil
 }
 
-// Close drains every space's publisher and closes its database.
+// Close drains every space's usage queue and publisher, then closes its
+// database.
 func (r *SpaceRegistry) Close(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	var errs []error
 	for space, handle := range r.spaces {
+		if err := handle.local.Close(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("space %s usage: %w", space, err))
+		}
 		if err := handle.pub.Close(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("space %s publisher: %w", space, err))
 		}

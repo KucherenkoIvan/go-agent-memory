@@ -4,6 +4,7 @@ package managememories
 
 import (
 	"context"
+	"strings"
 
 	"github.com/KucherenkoIvan/go-kernel/ddd"
 
@@ -30,13 +31,19 @@ type StoreCommand struct {
 	clock     ddd.Clock
 	repo      ports.MemoryRepository
 	events    ports.MemoryEventProducer
+	usage     ports.UsageRecorder
 }
 
-func NewStoreCommand(txManager ddd.TxManager, ids ddd.IDGenerator, clock ddd.Clock, repo ports.MemoryRepository, events ports.MemoryEventProducer) *StoreCommand {
-	return &StoreCommand{txManager: txManager, ids: ids, clock: clock, repo: repo, events: events}
+func NewStoreCommand(txManager ddd.TxManager, ids ddd.IDGenerator, clock ddd.Clock, repo ports.MemoryRepository, events ports.MemoryEventProducer, usage ports.UsageRecorder) *StoreCommand {
+	return &StoreCommand{txManager: txManager, ids: ids, clock: clock, repo: repo, events: events, usage: usage}
 }
 
-func (c *StoreCommand) Execute(ctx context.Context, in StoreInput) (domain.MemoryID, error) {
+func (c *StoreCommand) Execute(ctx context.Context, caller ports.Caller, in StoreInput) (domain.MemoryID, error) {
+	// the agent's free text when given; otherwise the caller names itself,
+	// so every face defaults the same way
+	if strings.TrimSpace(in.Source) == "" {
+		in.Source = caller.DefaultSource()
+	}
 	memory, err := domain.NewMemory(
 		domain.MemoryID(c.ids.NewID()),
 		in.Content, in.Summary, in.Keywords, in.Source, in.TTLHours,
@@ -68,7 +75,16 @@ func (c *StoreCommand) Execute(ctx context.Context, in StoreInput) (domain.Memor
 		if err := c.repo.Save(ctx, tx, memory); err != nil {
 			return err
 		}
-		return c.events.Publish(ctx, tx, memory.PopEvents()...)
+		if err := c.events.Publish(ctx, tx, memory.PopEvents()...); err != nil {
+			return err
+		}
+		event := ports.UsageEvent{Op: ports.OpStore, Caller: caller,
+			MemoryIDs: []string{string(memory.ID())}, Source: memory.Snapshot().Source}
+		if in.Supersedes != "" {
+			event.Op = ports.OpSupersede
+			event.MemoryIDs = append(event.MemoryIDs, in.Supersedes)
+		}
+		return c.usage.Record(ctx, tx, event)
 	})
 	if err != nil {
 		return "", err
@@ -83,13 +99,14 @@ type DeleteCommand struct {
 	txManager ddd.TxManager
 	repo      ports.MemoryRepository
 	events    ports.MemoryEventProducer
+	usage     ports.UsageRecorder
 }
 
-func NewDeleteCommand(txManager ddd.TxManager, repo ports.MemoryRepository, events ports.MemoryEventProducer) *DeleteCommand {
-	return &DeleteCommand{txManager: txManager, repo: repo, events: events}
+func NewDeleteCommand(txManager ddd.TxManager, repo ports.MemoryRepository, events ports.MemoryEventProducer, usage ports.UsageRecorder) *DeleteCommand {
+	return &DeleteCommand{txManager: txManager, repo: repo, events: events, usage: usage}
 }
 
-func (c *DeleteCommand) Execute(ctx context.Context, id domain.MemoryID) error {
+func (c *DeleteCommand) Execute(ctx context.Context, caller ports.Caller, id domain.MemoryID) error {
 	return c.txManager.WithinTx(ctx, func(tx ddd.Transaction) error {
 		memory, err := c.repo.GetByID(ctx, tx, id)
 		if err != nil {
@@ -101,7 +118,10 @@ func (c *DeleteCommand) Execute(ctx context.Context, id domain.MemoryID) error {
 		if err := c.repo.Delete(ctx, tx, id); err != nil {
 			return err
 		}
-		return c.events.Publish(ctx, tx, domain.NewMemoryDeletedEvent(domain.MemoryDeletedData{MemoryID: id}))
+		if err := c.events.Publish(ctx, tx, domain.NewMemoryDeletedEvent(domain.MemoryDeletedData{MemoryID: id})); err != nil {
+			return err
+		}
+		return c.usage.Record(ctx, tx, ports.UsageEvent{Op: ports.OpDelete, Caller: caller, MemoryIDs: []string{string(id)}})
 	})
 }
 
@@ -110,13 +130,14 @@ type RateCommand struct {
 	txManager ddd.TxManager
 	repo      ports.MemoryRepository
 	events    ports.MemoryEventProducer
+	usage     ports.UsageRecorder
 }
 
-func NewRateCommand(txManager ddd.TxManager, repo ports.MemoryRepository, events ports.MemoryEventProducer) *RateCommand {
-	return &RateCommand{txManager: txManager, repo: repo, events: events}
+func NewRateCommand(txManager ddd.TxManager, repo ports.MemoryRepository, events ports.MemoryEventProducer, usage ports.UsageRecorder) *RateCommand {
+	return &RateCommand{txManager: txManager, repo: repo, events: events, usage: usage}
 }
 
-func (c *RateCommand) Execute(ctx context.Context, id domain.MemoryID, up bool) error {
+func (c *RateCommand) Execute(ctx context.Context, caller ports.Caller, id domain.MemoryID, up bool) error {
 	return c.txManager.WithinTx(ctx, func(tx ddd.Transaction) error {
 		memory, err := c.repo.GetByID(ctx, tx, id)
 		if err != nil {
@@ -131,6 +152,13 @@ func (c *RateCommand) Execute(ctx context.Context, id domain.MemoryID, up bool) 
 		if err := c.repo.Save(ctx, tx, memory); err != nil {
 			return err
 		}
-		return c.events.Publish(ctx, tx, memory.PopEvents()...)
+		if err := c.events.Publish(ctx, tx, memory.PopEvents()...); err != nil {
+			return err
+		}
+		op := ports.OpRateUp
+		if !up {
+			op = ports.OpRateDown
+		}
+		return c.usage.Record(ctx, tx, ports.UsageEvent{Op: op, Caller: caller, MemoryIDs: []string{string(id)}})
 	})
 }

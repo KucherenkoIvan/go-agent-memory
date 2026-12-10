@@ -19,7 +19,18 @@ import (
 	"github.com/KucherenkoIvan/go-agent-memory/internal/shared/infra/storage"
 )
 
+// testCaller is who the end-to-end tests act as.
+var testCaller = ports.Caller{Face: ports.FaceCLI, Client: "test"}
+
 func setup(t *testing.T) (memories.Service, *storage.Store) {
+	t.Helper()
+	local, store := setupLocal(t)
+	return local.As(testCaller), store
+}
+
+// setupLocal returns the backend itself, for tests that flush its usage
+// queue (Close) before reading usage_events.
+func setupLocal(t *testing.T) (*memories.Local, *storage.Store) {
 	t.Helper()
 	store, err := storage.Open(context.Background(), ":memory:")
 	if err != nil {
@@ -30,7 +41,9 @@ func setup(t *testing.T) (memories.Service, *storage.Store) {
 	pub := events.NewChannelPublisher()
 	t.Cleanup(func() { _ = pub.Close(context.Background()) })
 
-	return memories.New(store.DB, pub), store
+	local := memories.New(store.DB, pub)
+	t.Cleanup(func() { _ = local.Close(context.Background()) })
+	return local, store
 }
 
 func mustStore(t *testing.T, svc memories.Service, in managememories.StoreInput) domain.MemoryID {
@@ -235,23 +248,25 @@ func TestTTL_ExpiredLeavesDefaultSearch(t *testing.T) {
 	repo := sqliteadapter.NewMemoryRepository(store.DB)
 	reader := sqliteadapter.NewMemoryReader(store.DB)
 	past := dddtest.FixedClock{Time: time.Now().Add(-48 * time.Hour)}
-	oldStore := managememories.NewStoreCommand(store.DB, ddd.UUIDv7Generator{}, past, repo, pub)
+	usage := sqliteadapter.NewUsageRecorder(store.DB, past)
+	t.Cleanup(func() { _ = usage.Close(context.Background()) })
+	oldStore := managememories.NewStoreCommand(store.DB, ddd.UUIDv7Generator{}, past, repo, pub, usage)
 
-	if _, err := oldStore.Execute(ctx, managememories.StoreInput{
+	if _, err := oldStore.Execute(ctx, testCaller, managememories.StoreInput{
 		Content: "freeze until yesterday", Summary: "temporary freeze",
 		Keywords: []string{"ops"}, Source: "test", TTLHours: 1, // expired 47h ago
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := oldStore.Execute(ctx, managememories.StoreInput{
+	if _, err := oldStore.Execute(ctx, testCaller, managememories.StoreInput{
 		Content: "long-lived fact", Summary: "keeper",
 		Keywords: []string{"ops"}, Source: "test", TTLHours: 30 * 24,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	search := managememories.NewSearchQuery(reader)
-	page, err := search.Execute(ctx, ports.SearchFilters{Keywords: []string{"ops"}})
+	search := managememories.NewSearchQuery(reader, usage)
+	page, err := search.Execute(ctx, testCaller, ports.SearchFilters{Keywords: []string{"ops"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +274,7 @@ func TestTTL_ExpiredLeavesDefaultSearch(t *testing.T) {
 		t.Fatalf("expired must be excluded: %+v", page.Results)
 	}
 
-	all, _ := search.Execute(ctx, ports.SearchFilters{Keywords: []string{"ops"}, IncludeDead: true})
+	all, _ := search.Execute(ctx, testCaller, ports.SearchFilters{Keywords: []string{"ops"}, IncludeDead: true})
 	if len(all.Results) != 2 {
 		t.Fatalf("--all must include expired: %+v", all.Results)
 	}

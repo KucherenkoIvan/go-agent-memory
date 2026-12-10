@@ -25,7 +25,7 @@ Keywords OR-match in both: throw in every candidate topic (project, task, techno
 **Store the moment you learn something durable** — a root cause, an environment or tooling gotcha, a decision and its why, a stated preference, a location. Not at end-of-session: compaction loses findings. Search first to avoid duplicates:
 
     recall memory store --summary "<one line>" -k <topic> -k <topic> --ttl <hours> \
-      [--supersedes <id>] "<content>"
+      [--source <your model>] [--supersedes <id>] "<content>"
 
 **Prune what should not exist** — the code or process it describes is gone, the decision was reverted, it was never true:
 

@@ -30,7 +30,7 @@ type App struct {
 	ctx     context.Context
 	svc     memories.Service
 	cleanup func()
-	connect Connect
+	connect scopedConnect
 	version string
 
 	mode    mode
@@ -51,7 +51,7 @@ type App struct {
 	st            *styles
 }
 
-func newApp(ctx context.Context, svc memories.Service, cleanup func(), connect Connect, version string) *App {
+func newApp(ctx context.Context, svc memories.Service, cleanup func(), connect scopedConnect, version string) *App {
 	st := newStyles()
 	spin := spinner.New(spinner.WithSpinner(spinner.MiniDot))
 	app := &App{

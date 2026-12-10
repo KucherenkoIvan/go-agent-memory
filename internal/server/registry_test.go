@@ -12,6 +12,7 @@ import (
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/application/usecases/managememories"
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/domain"
 	"github.com/KucherenkoIvan/go-agent-memory/internal/server"
+	"github.com/KucherenkoIvan/go-agent-memory/internal/shared/infra/storage"
 )
 
 func TestSpaceRegistry_IsolatesSpacesOnDisk(t *testing.T) {
@@ -20,16 +21,16 @@ func TestSpaceRegistry_IsolatesSpacesOnDisk(t *testing.T) {
 	ctx := context.Background()
 	t.Cleanup(func() { _ = registry.Close(ctx) })
 
-	svcA, err := registry.ServiceFor(ctx, "team-a")
+	backendA, err := registry.ServiceFor(ctx, "team-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	svcB, err := registry.ServiceFor(ctx, "team-b")
+	backendB, err := registry.ServiceFor(ctx, "team-b")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := svcA.Store(ctx, managememories.StoreInput{
+	if _, err := backendA.As(ports.Caller{Face: ports.FaceCLI}).Store(ctx, managememories.StoreInput{
 		Content: "a only", Summary: "s", Keywords: []string{"k"}, Source: "t", TTLHours: 30 * 24,
 	}); err != nil {
 		t.Fatal(err)
@@ -41,7 +42,7 @@ func TestSpaceRegistry_IsolatesSpacesOnDisk(t *testing.T) {
 			t.Fatalf("space file %s: %v", name, err)
 		}
 	}
-	results, err := searchResults(svcB, ctx, ports.SearchFilters{})
+	results, err := searchResults(backendB.As(ports.Caller{Face: ports.FaceCLI}), ctx, ports.SearchFilters{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,4 +95,36 @@ func TestSpaceRegistry_RejectsUnsafeNames(t *testing.T) {
 func searchResults(svc memories.Service, ctx context.Context, f ports.SearchFilters) ([]domain.SearchResult, error) {
 	page, err := svc.Search(ctx, f)
 	return page.Results, err
+}
+
+// Closing the registry flushes each space's queued read-path usage rows
+// before the file closes — the shutdown path is what makes reads count.
+func TestSpaceRegistry_CloseFlushesUsage(t *testing.T) {
+	dir := t.TempDir()
+	registry := server.NewSpaceRegistry(dir)
+	ctx := context.Background()
+
+	backend, err := registry.ServiceFor(ctx, "team-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.As(ports.Caller{Face: ports.FaceMCP}).Search(ctx, ports.SearchFilters{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := storage.Open(ctx, filepath.Join(dir, "team-a.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	var n int
+	if err := store.DB.DB().QueryRowContext(ctx, `SELECT count(*) FROM usage_events WHERE op = 'search'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("the queued search must be on disk after Close, got %d rows", n)
+	}
 }

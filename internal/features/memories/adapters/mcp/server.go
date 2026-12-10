@@ -25,7 +25,17 @@ import (
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/domain"
 )
 
-const defaultSource = "mcp"
+// callerOf identifies the harness from the MCP handshake (clientInfo.name)
+// — the one writer identity no agent has to type, so it stays countable.
+func callerOf(req *sdk.CallToolRequest) ports.Caller {
+	caller := ports.Caller{Face: ports.FaceMCP}
+	if req != nil && req.Session != nil {
+		if params := req.Session.InitializeParams(); params != nil && params.ClientInfo != nil {
+			caller.Client = ports.NormalizeClient(params.ClientInfo.Name)
+		}
+	}
+	return caller
+}
 
 // NewServer builds the MCP server with all memory tools registered.
 //
@@ -34,7 +44,7 @@ const defaultSource = "mcp"
 // sends once per session. Tool descriptions say what a tool does and stop
 // there; repeating the policy six times is how a five-tool server costs
 // thousands of tokens before it is ever called.
-func NewServer(svc memories.Service, version string) *sdk.Server {
+func NewServer(backend memories.Backend, version string) *sdk.Server {
 	server := sdk.NewServer(&sdk.Implementation{
 		Name:    "recall",
 		Title:   "Recall — agent memory",
@@ -57,32 +67,32 @@ If your harness has builtin memory, recall is still the primary store — it is 
 	sdk.AddTool(server, &sdk.Tool{
 		Name:        "store_memory",
 		Description: "Store a memory for future agents. Pass supersedes to correct an existing one.",
-	}, storeHandler(svc))
+	}, storeHandler(backend))
 
 	sdk.AddTool(server, &sdk.Tool{
 		Name:        "search_memory",
 		Description: "Ranked summaries by keyword and full text. Keywords OR-match and boost rank; and=true requires all. Returns ids to get or rate.",
-	}, searchHandler(svc))
+	}, searchHandler(backend))
 
 	sdk.AddTool(server, &sdk.Tool{
 		Name:        "get_memory",
 		Description: "Full content for one or more ids. Counts as a read.",
-	}, getHandler(svc))
+	}, getHandler(backend))
 
 	sdk.AddTool(server, &sdk.Tool{
 		Name:        "rate_memory",
 		Description: "Rate memories you used: up if correct and helpful, down if wrong or misleading.",
-	}, rateHandler(svc))
+	}, rateHandler(backend))
 
 	sdk.AddTool(server, &sdk.Tool{
 		Name:        "delete_memory",
 		Description: "Delete permanently — no undo. For memories describing something gone or never true; use store(supersedes) when the topic survives and only the knowledge changed.",
-	}, deleteHandler(svc))
+	}, deleteHandler(backend))
 
 	sdk.AddTool(server, &sdk.Tool{
 		Name:        "pack",
 		Description: "Session bootstrap: top-ranked memories for the keywords as one markdown block within a character budget. Keywords OR-match — throw in every candidate topic.",
-	}, packHandler(svc))
+	}, packHandler(backend))
 
 	return server
 }
@@ -105,18 +115,14 @@ type storeIn struct {
 	// Supersedes corrects an existing memory: it leaves default search, this
 	// one replaces it.
 	Supersedes string `json:"supersedes,omitempty" jsonschema:"id of the memory this one corrects"`
-	Source     string `json:"source,omitempty" jsonschema:"who is writing, e.g. harness/model"`
+	Source     string `json:"source,omitempty" jsonschema:"your model, e.g. claude-opus-5-5"`
 }
 
-func storeHandler(svc memories.Service) sdk.ToolHandlerFor[storeIn, any] {
-	return func(ctx context.Context, _ *sdk.CallToolRequest, in storeIn) (*sdk.CallToolResult, any, error) {
-		source := in.Source
-		if source == "" {
-			source = defaultSource
-		}
-		id, err := svc.Store(ctx, managememories.StoreInput{
+func storeHandler(backend memories.Backend) sdk.ToolHandlerFor[storeIn, any] {
+	return func(ctx context.Context, req *sdk.CallToolRequest, in storeIn) (*sdk.CallToolResult, any, error) {
+		id, err := backend.As(callerOf(req)).Store(ctx, managememories.StoreInput{
 			Content: in.Content, Summary: in.Summary,
-			Keywords: in.Keywords, Source: source, TTLHours: in.TTLHours, Supersedes: in.Supersedes,
+			Keywords: in.Keywords, Source: in.Source, TTLHours: in.TTLHours, Supersedes: in.Supersedes,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -137,8 +143,8 @@ type searchIn struct {
 	All      bool     `json:"all,omitempty" jsonschema:"include superseded and expired"`
 }
 
-func searchHandler(svc memories.Service) sdk.ToolHandlerFor[searchIn, any] {
-	return func(ctx context.Context, _ *sdk.CallToolRequest, in searchIn) (*sdk.CallToolResult, any, error) {
+func searchHandler(backend memories.Backend) sdk.ToolHandlerFor[searchIn, any] {
+	return func(ctx context.Context, req *sdk.CallToolRequest, in searchIn) (*sdk.CallToolResult, any, error) {
 		since, err := parseTime(in.Since)
 		if err != nil {
 			return nil, nil, err
@@ -156,7 +162,7 @@ func searchHandler(svc memories.Service) sdk.ToolHandlerFor[searchIn, any] {
 		} else {
 			filters.KeywordsAny = in.Keywords
 		}
-		page, err := svc.Search(ctx, filters)
+		page, err := backend.As(callerOf(req)).Search(ctx, filters)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -189,11 +195,12 @@ type getIn struct {
 	IDs []string `json:"ids" jsonschema:"one or more memory ids"`
 }
 
-func getHandler(svc memories.Service) sdk.ToolHandlerFor[getIn, any] {
-	return func(ctx context.Context, _ *sdk.CallToolRequest, in getIn) (*sdk.CallToolResult, any, error) {
+func getHandler(backend memories.Backend) sdk.ToolHandlerFor[getIn, any] {
+	return func(ctx context.Context, req *sdk.CallToolRequest, in getIn) (*sdk.CallToolResult, any, error) {
 		blocks := make([]string, 0, len(in.IDs))
+		scoped := backend.As(callerOf(req))
 		for _, id := range in.IDs {
-			model, err := svc.Get(ctx, domain.MemoryID(id))
+			model, err := scoped.Get(ctx, domain.MemoryID(id))
 			if err != nil {
 				return nil, nil, err
 			}
@@ -220,11 +227,12 @@ type rateIn struct {
 	Verdict string   `json:"verdict" jsonschema:"up or down"`
 }
 
-func rateHandler(svc memories.Service) sdk.ToolHandlerFor[rateIn, any] {
-	return func(ctx context.Context, _ *sdk.CallToolRequest, in rateIn) (*sdk.CallToolResult, any, error) {
+func rateHandler(backend memories.Backend) sdk.ToolHandlerFor[rateIn, any] {
+	return func(ctx context.Context, req *sdk.CallToolRequest, in rateIn) (*sdk.CallToolResult, any, error) {
 		up := in.Verdict != "down"
+		scoped := backend.As(callerOf(req))
 		for _, id := range in.IDs {
-			if err := svc.Rate(ctx, domain.MemoryID(id), up); err != nil {
+			if err := scoped.Rate(ctx, domain.MemoryID(id), up); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -236,9 +244,9 @@ type deleteIn struct {
 	ID string `json:"id"`
 }
 
-func deleteHandler(svc memories.Service) sdk.ToolHandlerFor[deleteIn, any] {
-	return func(ctx context.Context, _ *sdk.CallToolRequest, in deleteIn) (*sdk.CallToolResult, any, error) {
-		if err := svc.Delete(ctx, domain.MemoryID(in.ID)); err != nil {
+func deleteHandler(backend memories.Backend) sdk.ToolHandlerFor[deleteIn, any] {
+	return func(ctx context.Context, req *sdk.CallToolRequest, in deleteIn) (*sdk.CallToolResult, any, error) {
+		if err := backend.As(callerOf(req)).Delete(ctx, domain.MemoryID(in.ID)); err != nil {
 			return nil, nil, err
 		}
 		return text("deleted " + in.ID)
@@ -251,9 +259,9 @@ type packIn struct {
 	BudgetChars int      `json:"budgetChars,omitempty" jsonschema:"max characters, default 4000"`
 }
 
-func packHandler(svc memories.Service) sdk.ToolHandlerFor[packIn, any] {
-	return func(ctx context.Context, _ *sdk.CallToolRequest, in packIn) (*sdk.CallToolResult, any, error) {
-		pack, err := svc.Recall(ctx, in.Keywords, in.Text, in.BudgetChars)
+func packHandler(backend memories.Backend) sdk.ToolHandlerFor[packIn, any] {
+	return func(ctx context.Context, req *sdk.CallToolRequest, in packIn) (*sdk.CallToolResult, any, error) {
+		pack, err := backend.As(callerOf(req)).Recall(ctx, in.Keywords, in.Text, in.BudgetChars)
 		if err != nil {
 			return nil, nil, err
 		}

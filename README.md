@@ -97,6 +97,7 @@ Stored memories' `source` becomes the key's name server-side, so shared writes a
 - **Agents never edit** — corrections supersede (the old memory keeps existing, drops out of default search, `--all` shows everything); what is obsolete beyond correcting is deleted outright, by agent or human.
 - **Everything expires**: `--ttl <hours>` is required at store time — the writer decides how long the fact stays useful (max 10 years). Expired memories leave default search like superseded ones; `--all` still finds them.
 - **Keywords are the only axis** — lowercase, free-form, unlimited. `kind:decision`, `project:myapp`, `task:lint` are conventions, not schema: `kind` was a required column until it proved to be a keyword wearing one.
+- **Usage is logged** for analytics: every successful agent call appends a row to `usage_events` — op, face (`mcp`/`cli`/`tui`), harness, the memory ids touched (pack and search results included), the query. TUI searches are left out (they fire per keystroke). The harness comes from the MCP handshake; shell-out agents set `RECALL_CLIENT` (Claude Code is detected). Locally the table is in your memory file and nothing leaves the machine; in hosted mode the server keeps every client's rows, queries included, in the space file.
 - **Ranking** = text relevance (FTS5) ⊕ explicit ratings (dominant) ⊕ recency ⊕ access counts. Rate what you use; future agents benefit.
 - **Summaries are required**: search returns summaries, `get` returns bodies — retrieval stays cheap to scan.
 

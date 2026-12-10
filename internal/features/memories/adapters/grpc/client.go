@@ -8,13 +8,14 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories"
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/application/ports"
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/application/usecases/managememories"
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/domain"
 )
 
-// Client is the remote implementation of memories.Service: same facade,
-// gRPC underneath. Faces never know which one they got.
+// Client is the remote memories.Backend: same facade, gRPC underneath.
+// Faces never know which one they got.
 type Client struct {
 	rpc    recallv1.MemoryServiceClient
 	apiKey string
@@ -24,11 +25,29 @@ func NewClient(conn grpc.ClientConnInterface, apiKey string) *Client {
 	return &Client{rpc: recallv1.NewMemoryServiceClient(conn), apiKey: apiKey}
 }
 
-func (c *Client) auth(ctx context.Context) context.Context {
-	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+c.apiKey)
+// As returns the Service whose calls the server attributes to caller. The
+// client is normalized here too: grpc-go rejects non-ASCII or control
+// characters in metadata, which would fail every RPC. The key name is the
+// server's to set; the client never sends one.
+func (c *Client) As(caller ports.Caller) memories.Service {
+	caller.Client = ports.NormalizeClient(caller.Client)
+	return &remoteService{rpc: c.rpc, apiKey: c.apiKey, caller: caller}
 }
 
-func (c *Client) Store(ctx context.Context, in managememories.StoreInput) (domain.MemoryID, error) {
+type remoteService struct {
+	rpc    recallv1.MemoryServiceClient
+	apiKey string
+	caller ports.Caller
+}
+
+func (c *remoteService) auth(ctx context.Context) context.Context {
+	return metadata.AppendToOutgoingContext(ctx,
+		"authorization", "Bearer "+c.apiKey,
+		mdFace, c.caller.Face,
+		mdClient, c.caller.Client)
+}
+
+func (c *remoteService) Store(ctx context.Context, in managememories.StoreInput) (domain.MemoryID, error) {
 	resp, err := c.rpc.Store(c.auth(ctx), &recallv1.StoreRequest{
 		Content: in.Content, Summary: in.Summary,
 		Keywords: in.Keywords, Source: in.Source,
@@ -41,7 +60,7 @@ func (c *Client) Store(ctx context.Context, in managememories.StoreInput) (domai
 	return domain.MemoryID(resp.GetId()), nil
 }
 
-func (c *Client) Search(ctx context.Context, filters ports.SearchFilters) (domain.SearchPage, error) {
+func (c *remoteService) Search(ctx context.Context, filters ports.SearchFilters) (domain.SearchPage, error) {
 	var since, until *timestamppb.Timestamp
 	if !filters.Since.IsZero() {
 		since = timestamppb.New(filters.Since)
@@ -76,7 +95,7 @@ func (c *Client) Search(ctx context.Context, filters ports.SearchFilters) (domai
 	return domain.SearchPage{Results: results, Total: int(resp.GetTotal())}, nil
 }
 
-func (c *Client) Get(ctx context.Context, id domain.MemoryID) (*domain.MemoryReadModel, error) {
+func (c *remoteService) Get(ctx context.Context, id domain.MemoryID) (*domain.MemoryReadModel, error) {
 	resp, err := c.rpc.Get(c.auth(ctx), &recallv1.GetRequest{Id: string(id)})
 	if err != nil {
 		return nil, mapRemoteError(err)
@@ -92,12 +111,12 @@ func (c *Client) Get(ctx context.Context, id domain.MemoryID) (*domain.MemoryRea
 	}, nil
 }
 
-func (c *Client) Rate(ctx context.Context, id domain.MemoryID, up bool) error {
+func (c *remoteService) Rate(ctx context.Context, id domain.MemoryID, up bool) error {
 	_, err := c.rpc.Rate(c.auth(ctx), &recallv1.RateRequest{Id: string(id), Up: up})
 	return mapRemoteError(err)
 }
 
-func (c *Client) Recall(ctx context.Context, keywords []string, text string, budgetChars int) (string, error) {
+func (c *remoteService) Recall(ctx context.Context, keywords []string, text string, budgetChars int) (string, error) {
 	resp, err := c.rpc.Recall(c.auth(ctx), &recallv1.RecallRequest{
 		Keywords:    keywords,
 		Text:        text,
@@ -109,7 +128,7 @@ func (c *Client) Recall(ctx context.Context, keywords []string, text string, bud
 	return resp.GetContext(), nil
 }
 
-func (c *Client) Delete(ctx context.Context, id domain.MemoryID) error {
+func (c *remoteService) Delete(ctx context.Context, id domain.MemoryID) error {
 	_, err := c.rpc.Delete(c.auth(ctx), &recallv1.DeleteRequest{Id: string(id)})
 	return mapRemoteError(err)
 }

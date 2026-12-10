@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,10 +27,12 @@ import (
 // mapResolver backs each space with a real local service over :memory:.
 type mapResolver struct {
 	t      *testing.T
-	spaces map[string]memories.Service
+	spaces map[string]memories.Backend
+	stores map[string]*storage.Store
+	locals map[string]*memories.Local
 }
 
-func (r *mapResolver) ServiceFor(ctx context.Context, space string) (memories.Service, error) {
+func (r *mapResolver) ServiceFor(ctx context.Context, space string) (memories.Backend, error) {
 	if svc, ok := r.spaces[space]; ok {
 		return svc, nil
 	}
@@ -40,14 +43,27 @@ func (r *mapResolver) ServiceFor(ctx context.Context, space string) (memories.Se
 	r.t.Cleanup(func() { _ = store.Close() })
 	pub := events.NewChannelPublisher()
 	r.t.Cleanup(func() { _ = pub.Close(context.Background()) })
-	svc := memories.New(store.DB, pub)
-	r.spaces[space] = svc
-	return svc, nil
+	local := memories.New(store.DB, pub)
+	r.t.Cleanup(func() { _ = local.Close(context.Background()) })
+	r.spaces[space] = local
+	r.stores[space] = store
+	r.locals[space] = local
+	return local, nil
 }
 
 // setup builds the full hosted stack in-process: real apikeys service, real
 // auth interceptor, real handler over real per-space local services.
-func setup(t *testing.T) (keys apikeys.Service, dial func(apiKey string) *grpcadapter.Client) {
+// setup dials services already scoped to a CLI caller — what every face
+// hands its commands.
+func setup(t *testing.T) (keys apikeys.Service, dial func(apiKey string) memories.Service) {
+	t.Helper()
+	keys, dialBackend, _ := setupWithResolver(t)
+	return keys, func(apiKey string) memories.Service {
+		return dialBackend(apiKey).As(ports.Caller{Face: ports.FaceCLI, Client: "test"})
+	}
+}
+
+func setupWithResolver(t *testing.T) (keys apikeys.Service, dial func(apiKey string) *grpcadapter.Client, resolver *mapResolver) {
 	t.Helper()
 
 	keysStore, err := storage.OpenServer(context.Background(), ":memory:")
@@ -61,12 +77,13 @@ func setup(t *testing.T) (keys apikeys.Service, dial func(apiKey string) *grpcad
 		grpckit.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 		grpckit.WithUnaryInterceptor(grpcauth.UnaryInterceptor(keys)),
 	)
-	recallv1.RegisterMemoryServiceServer(srv, grpcadapter.NewHandler(&mapResolver{t: t, spaces: map[string]memories.Service{}}))
+	resolver = &mapResolver{t: t, spaces: map[string]memories.Backend{}, stores: map[string]*storage.Store{}, locals: map[string]*memories.Local{}}
+	recallv1.RegisterMemoryServiceServer(srv, grpcadapter.NewHandler(resolver))
 	conn := grpckittest.Serve(t, srv)
 
 	return keys, func(apiKey string) *grpcadapter.Client {
 		return grpcadapter.NewClient(conn, apiKey)
-	}
+	}, resolver
 }
 
 func TestRemoteRoundtrip_SourceIsKeyName(t *testing.T) {
@@ -206,4 +223,78 @@ func TestSpaceIsolation_AtTheHandler(t *testing.T) {
 func searchResults(svc memories.Service, ctx context.Context, f ports.SearchFilters) ([]domain.SearchResult, error) {
 	page, err := svc.Search(ctx, f)
 	return page.Results, err
+}
+
+// The caller crosses the wire as metadata: the server records the declared
+// face and harness, pins the key name from auth, drops a face it does not
+// know, and records searches only for agent faces.
+func TestRemoteUsage_CallerCrossesTheWire(t *testing.T) {
+	keys, dial, resolver := setupWithResolver(t)
+	ctx := context.Background()
+
+	created, err := keys.Create(ctx, "laptop-ivan", "team-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := dial(created.RawToken)
+
+	agent := backend.As(ports.Caller{Face: ports.FaceCLI, Client: "Claude Code", KeyName: "forged"})
+	id, err := agent.Store(ctx, managememories.StoreInput{
+		Content: "c", Summary: "s", Keywords: []string{"k"}, TTLHours: 24,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agent.Search(ctx, ports.SearchFilters{KeywordsAny: []string{"k"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agent.Recall(ctx, []string{"k"}, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	// a human and a face-less (or unknown-face) client: their gets count,
+	// their searches do not
+	for _, caller := range []ports.Caller{{Face: ports.FaceTUI}, {Face: "robot", Client: "x"}, {}} {
+		svc := backend.As(caller)
+		if _, err := svc.Search(ctx, ports.SearchFilters{KeywordsAny: []string{"k"}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Recall(ctx, []string{"k"}, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Get(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := resolver.locals["team-x"].Close(ctx); err != nil { // flush the read queue
+		t.Fatal(err)
+	}
+
+	rows, err := resolver.stores["team-x"].DB.DB().QueryContext(ctx,
+		`SELECT op, face, client, key_name FROM usage_events ORDER BY pk`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close() //nolint:errcheck // test cursor
+	var got []string
+	for rows.Next() {
+		var op, face, cl, key string
+		if err := rows.Scan(&op, &face, &cl, &key); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, op+"|"+face+"|"+cl+"|"+key)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"store|cli|claude-code|laptop-ivan",
+		"search|cli|claude-code|laptop-ivan",
+		"pack|cli|claude-code|laptop-ivan",
+		"get|tui||laptop-ivan",
+		"get||x|laptop-ivan",
+		"get|||laptop-ivan",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("usage rows:\n got %v\nwant %v", got, want)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories"
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/application/ports"
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/application/usecases/managememories"
 	"github.com/KucherenkoIvan/go-agent-memory/internal/features/memories/domain"
@@ -13,6 +14,7 @@ import (
 // fakeService is the hand-written test double for the facade: canned
 // results, recorded calls, injectable errors.
 type fakeService struct {
+	callers  []ports.Caller
 	searches []ports.SearchFilters
 	rates    []struct {
 		ID string
@@ -101,4 +103,10 @@ func someResult(id, summary string) domain.SearchResult {
 	return domain.SearchResult{
 		ID: id, Summary: summary, Keywords: []string{"k"}, Source: "test", CreatedAt: time.Now(),
 	}
+}
+
+// As records the caller a face scoped the facade to; the fake stays itself.
+func (f *fakeService) As(caller ports.Caller) memories.Service {
+	f.callers = append(f.callers, caller)
+	return f
 }

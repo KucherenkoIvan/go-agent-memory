@@ -24,7 +24,7 @@ import (
 
 // Connect is provided by the composition root: it opens the backend (local
 // file or remote client) and returns the facade plus a cleanup.
-type Connect func(ctx context.Context) (memories.Service, func(), error)
+type Connect func(ctx context.Context) (memories.Backend, func(), error)
 
 type options struct {
 	output string // auto|json|text
@@ -44,7 +44,7 @@ func New(version string, connect Connect, extra ...*cobra.Command) *cobra.Comman
 		SilenceErrors: true,
 	}
 	root.PersistentFlags().StringVar(&opts.output, "output", "auto", "output format: auto|json|text")
-	root.PersistentFlags().StringVar(&opts.source, "source", "cli", "who is writing (harness/model/session)")
+	root.PersistentFlags().StringVar(&opts.source, "source", "", "your model, e.g. claude-opus-5-5 (default: the harness, else cli)")
 
 	// -v prints the version; completion works but stays out of the listing.
 	root.Flags().BoolP("version", "v", false, "print version information")
@@ -52,12 +52,12 @@ func New(version string, connect Connect, extra ...*cobra.Command) *cobra.Comman
 
 	withService := func(run func(cmd *cobra.Command, args []string, svc memories.Service) error) func(*cobra.Command, []string) error {
 		return func(cmd *cobra.Command, args []string) error {
-			svc, cleanup, err := connect(cmd.Context())
+			backend, cleanup, err := connect(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer cleanup()
-			return run(cmd, args, svc)
+			return run(cmd, args, backend.As(cliCaller()))
 		}
 	}
 
@@ -354,4 +354,16 @@ func parseTimeFlag(raw string) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("time must be RFC3339 or YYYY-MM-DD, got %q", raw)
 	}
 	return t, nil
+}
+
+// cliCaller names the harness a shell-out came from: RECALL_CLIENT when the
+// harness (or its config) sets it, else claude-code when Claude Code's own
+// CLAUDECODE marker is in the environment — the same name its MCP handshake
+// sends, so both faces count as one client.
+func cliCaller() ports.Caller {
+	caller := ports.Caller{Face: ports.FaceCLI, Client: ports.NormalizeClient(os.Getenv("RECALL_CLIENT"))}
+	if caller.Client == "" && os.Getenv("CLAUDECODE") == "1" {
+		caller.Client = "claude-code"
+	}
+	return caller
 }

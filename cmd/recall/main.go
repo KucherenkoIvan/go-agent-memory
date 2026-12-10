@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"time"
 
 	"github.com/KucherenkoIvan/go-kernel/events"
 	"github.com/KucherenkoIvan/go-kernel/grpckit"
@@ -25,6 +26,10 @@ import (
 )
 
 var version = "dev" // set via -ldflags; go-install builds resolve from build info
+
+// usageFlushBudget bounds the exit-time flush of queued usage events — past
+// it the process exits and the rows are lost, never the user's time.
+const usageFlushBudget = 2 * time.Second
 
 // resolveVersion prefers the ldflags stamp, then the module version Go
 // embeds for `go install @tag` builds, and annotates with the VCS revision
@@ -64,7 +69,7 @@ func main() {
 
 	version := resolveVersion()
 
-	connect := func(ctx context.Context) (memories.Service, func(), error) {
+	connect := func(ctx context.Context) (memories.Backend, func(), error) {
 		// remote mode: one config file flips every face to the hosted memory
 		if remote, err := remotecfg.Resolve(); err != nil {
 			return nil, nil, err
@@ -90,13 +95,18 @@ func main() {
 		}
 
 		pub := events.NewChannelPublisher()
-		svc := memories.New(store.DB, pub)
+		local := memories.New(store.DB, pub)
 
 		cleanup := func() {
+			// flush queued read-path usage rows; bounded so a foreign write
+			// lock cannot hold a finished one-shot hostage
+			ctx, cancel := context.WithTimeout(context.Background(), usageFlushBudget)
+			defer cancel()
+			_ = local.Close(ctx)
 			_ = pub.Close(context.Background()) // drain in-process reactions
 			_ = store.Close()
 		}
-		return svc, cleanup, nil
+		return local, cleanup, nil
 	}
 
 	// server-admin commands work on the server data dir directly

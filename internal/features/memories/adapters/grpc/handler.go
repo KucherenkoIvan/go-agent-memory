@@ -22,7 +22,7 @@ import (
 // ServiceResolver hands out the per-space Service — the seam between the
 // transport and the server's space registry.
 type ServiceResolver interface {
-	ServiceFor(ctx context.Context, space string) (memories.Service, error)
+	ServiceFor(ctx context.Context, space string) (memories.Backend, error)
 }
 
 type Handler struct {
@@ -41,11 +41,11 @@ func (h *Handler) resolve(ctx context.Context) (memories.Service, identity.Ident
 		// defense in depth — only reachable if the interceptor is miswired
 		return nil, identity.Identity{}, status.Error(codes.Unauthenticated, "invalid_api_key")
 	}
-	svc, err := h.resolver.ServiceFor(ctx, ident.Space)
+	backend, err := h.resolver.ServiceFor(ctx, ident.Space)
 	if err != nil {
 		return nil, identity.Identity{}, err
 	}
-	return svc, ident, nil
+	return backend.As(callerFrom(ctx, ident)), ident, nil
 }
 
 func (h *Handler) Store(ctx context.Context, req *recallv1.StoreRequest) (*recallv1.StoreResponse, error) {
