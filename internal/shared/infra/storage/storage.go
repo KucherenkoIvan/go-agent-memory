@@ -39,27 +39,25 @@ type Store struct {
 }
 
 // Open opens (creating if missing) the database and applies migrations.
-// Concurrent recall processes are fine — migrations are the one racy moment,
-// and they are idempotent (schema_migrations) and fast.
+// Concurrent recall processes are fine, starting together included: the
+// kernel retries the open while another process switches a new file to WAL,
+// and applies each migration once under the write lock.
 func Open(ctx context.Context, path string) (*Store, error) {
 	if err := ensureDir(path); err != nil {
 		return nil, err
 	}
 
-	db, err := sqlite.Open(path)
-	if err != nil {
-		return nil, err
-	}
-
-	// read-path tuning on top of the kernel defaults; the client pools a
-	// single connection, so per-connection pragmas hold for the process.
+	// read-path tuning on top of the kernel defaults. A file database has a
+	// connection pool, so the pragmas go through WithPragma: every pooled
+	// connection runs them, where an Exec after opening reaches one.
 	// temp_store keeps sort/group spills in RAM; the cache ceiling (64MB)
 	// matters for big stores and costs nothing for small ones.
-	for _, pragma := range []string{"PRAGMA temp_store = MEMORY", "PRAGMA cache_size = -65536"} {
-		if _, err := db.DB().ExecContext(ctx, pragma); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("storage: %s: %w", pragma, err)
-		}
+	db, err := sqlite.OpenWith(path,
+		sqlite.WithPragma("temp_store", "MEMORY"),
+		sqlite.WithPragma("cache_size", "-65536"),
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	migrations, err := fs.Sub(migrationsFS, "migrations")

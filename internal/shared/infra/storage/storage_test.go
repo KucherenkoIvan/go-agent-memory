@@ -71,3 +71,35 @@ func TestMultiProcessModel_ConcurrentStores(t *testing.T) {
 		t.Fatalf("fts matches = %d, want 20 (triggers must index all writers)", matches)
 	}
 }
+
+// The read-path pragmas are per connection, and a file database has a pool:
+// every connection the pool opens has to carry them, not the first one only.
+func TestOpen_ReadPragmasReachEveryPooledConnection(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := storage.Open(ctx, filepath.Join(t.TempDir(), "memory.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// held together, so the pool has to open a new connection for each
+	for i := range 4 {
+		conn, err := store.DB.DB().Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+
+		var tempStore, cacheSize int
+		if err := conn.QueryRowContext(ctx, `PRAGMA temp_store`).Scan(&tempStore); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize); err != nil {
+			t.Fatal(err)
+		}
+		if tempStore != 2 || cacheSize != -65536 {
+			t.Errorf("connection %d: temp_store = %d, cache_size = %d, want 2 (MEMORY) and -65536", i, tempStore, cacheSize)
+		}
+	}
+}
